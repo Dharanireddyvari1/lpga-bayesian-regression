@@ -1,0 +1,267 @@
+---
+title: "Predicting LPGA Per-Round Prize Winnings with Bayesian Regression"
+author: "Dharani Reddyvari & Cailey Biesecker"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center")
+set.seed(2024)  # reproducible MCMC draws and K-fold splits
+
+fig_dir <- file.path("..", "figures")
+dir.create(fig_dir, showWarnings = FALSE)
+save_fig <- function(plot, name, width = 7, height = 5) {
+  ggplot2::ggsave(file.path(fig_dir, name), plot, width = width, height = height, dpi = 150)
+}
+```
+
+## Packages and data
+
+```{r packages}
+library(tidyverse)
+library(rstanarm)
+library(bayesplot)
+library(loo)
+library(GGally)
+library(gridExtra)
+
+lpga_raw <- read_csv(file.path("..", "data", "LPGA.csv"))
+glimpse(lpga_raw)
+```
+
+The data has 100 LPGA players from the 2008 season. Each player has seven performance
+statistics and `przrnd`, the average prize money won per round. That is the response variable.
+
+| Variable   | Description                                   |
+|------------|-----------------------------------------------|
+| `rounds`   | Number of rounds played                       |
+| `avedist`  | Average drive distance (yards)                |
+| `pctfrwy`  | Percentage of fairways hit                    |
+| `pctgrn`   | Percentage of greens in regulation            |
+| `aveputt`  | Average putts per round                       |
+| `avesand`  | Average sand shots per round                  |
+| `pctsndsv` | Sand save percentage                          |
+| `przrnd`   | Average prize money per round (USD) — response |
+
+## Exploratory data analysis
+
+```{r eda-summary}
+summary(lpga_raw)
+```
+
+```{r eda-histograms, fig.width=10, fig.height=5}
+lpga <- lpga_raw %>% select(-Golfer)
+
+lpga %>%
+  select(-przrnd) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value") %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 12, fill = "grey80", colour = "black") +
+  facet_wrap(~ variable, scales = "free", ncol = 4) +
+  theme_classic()
+```
+
+The predictors look roughly symmetric. Prize money per round is strongly right-skewed:
+a few top players win most of the money. A log transform makes it close to symmetric.
+
+```{r eda-response, fig.width=8, fig.height=3.5}
+p_raw <- ggplot(lpga, aes(przrnd)) +
+  geom_histogram(bins = 10, fill = "grey80", colour = "black") +
+  labs(x = "Prize money per round ($)", y = "Count") + theme_classic()
+p_log <- ggplot(lpga, aes(log(przrnd))) +
+  geom_histogram(bins = 10, fill = "grey80", colour = "black") +
+  labs(x = "log(Prize money per round)", y = "Count") + theme_classic()
+grid.arrange(p_raw, p_log, ncol = 2)
+```
+
+```{r eda-pairs, fig.width=10, fig.height=10}
+ggpairs(lpga)
+```
+
+```{r eda-correlations}
+cor(lpga)[, "przrnd"] %>% sort() %>% round(3)
+```
+
+The three predictors most strongly correlated with prize money are **rounds played** (0.71),
+**greens in regulation %** (0.60) and **average putts per round** (−0.47).
+
+## Feature preparation
+
+All predictors are centred and divided by one standard deviation. This puts the coefficients
+on the same scale so they can be compared directly.
+
+```{r standardize}
+standardize <- function(x) (x - mean(x)) / sd(x)
+
+lpga_model <- lpga %>%
+  mutate(log_przrnd = log(przrnd),
+         across(c(rounds, avedist, pctfrwy, pctgrn, aveputt, avesand, pctsndsv),
+                standardize, .names = "{.col}_std"))
+```
+
+## Models
+
+All models are Bayesian linear regressions on `log(przrnd)`, fitted with `rstanarm::stan_glm`.
+
+1. **All predictors**: all seven standardized predictors, with the default weakly informative priors.
+2. **3 predictors**: rounds, greens in regulation % and average putts, with the default priors.
+3. **3 predictors + Laplace prior**: the same three predictors with a Laplace prior
+   (location 0, scale 0.5). This prior pulls coefficients toward zero, similar to a Bayesian lasso.
+   Scales between 0 and 1 were tried, and 0.5 performed best.
+
+```{r fit-models}
+fit_all <- stan_glm(
+  log_przrnd ~ rounds_std + pctgrn_std + aveputt_std + pctsndsv_std +
+    pctfrwy_std + avedist_std + avesand_std,
+  data = lpga_model, refresh = 0, seed = 2024)
+
+fit_3 <- stan_glm(
+  log_przrnd ~ rounds_std + pctgrn_std + aveputt_std,
+  data = lpga_model, refresh = 0, seed = 2024)
+
+fit_3_laplace <- stan_glm(
+  log_przrnd ~ rounds_std + pctgrn_std + aveputt_std,
+  data = lpga_model, refresh = 0, seed = 2024,
+  prior = laplace(location = 0, scale = 0.5))
+```
+
+## Model comparison
+
+The models are compared on in-sample fit (Bayesian R²), approximate out-of-sample fit
+(LOO R²), and 10-fold cross-validated expected log predictive density (ELPD).
+
+```{r compare}
+kf_all       <- kfold(fit_all, K = 10)
+kf_3         <- kfold(fit_3, K = 10)
+kf_3_laplace <- kfold(fit_3_laplace, K = 10)
+
+loo_compare(list(`All predictors` = kf_all,
+                 `3 predictors` = kf_3,
+                 `3 predictors + Laplace prior` = kf_3_laplace)) %>%
+  print(digits = 3)
+
+tibble(
+  model       = c("3 predictors + Laplace prior", "3 predictors", "All predictors"),
+  bayes_R2    = map_dbl(list(fit_3_laplace, fit_3, fit_all), ~ median(bayes_R2(.x))),
+  loo_R2      = map_dbl(list(fit_3_laplace, fit_3, fit_all), ~ median(loo_R2(.x)))
+) %>% mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+The two 3-predictor models predict new data as well as the full model, and better on
+cross-validated ELPD. The full model's four extra predictors add complexity without improving
+predictions. The Laplace-prior model is chosen because it fits as well as the plain 3-predictor
+model and its shrinkage makes it more robust.
+
+## Selected model
+
+```{r final-model}
+print(fit_3_laplace, digits = 3)
+posterior_interval(fit_3_laplace, prob = 0.95) %>% round(3)
+```
+
+The response is on the log scale, so `exp(coefficient)` is the multiplicative change in prize
+money per round for a one-standard-deviation increase in that predictor, holding the others fixed.
+
+```{r interpret}
+coef(fit_3_laplace)[-1] %>%
+  enframe("predictor", "estimate") %>%
+  mutate(pct_change_per_sd = round(100 * (exp(estimate) - 1), 1))
+```
+
+## Model checking
+
+```{r ppc}
+y_rep <- posterior_predict(fit_3_laplace)
+p_ppc <- ppc_dens_overlay(lpga_model$log_przrnd, y_rep[1:100, ])
+p_ppc
+save_fig(p_ppc, "posterior_predictive_check.png")
+```
+
+```{r residuals, fig.width=10, fig.height=4}
+res <- tibble(fitted = fitted(fit_3_laplace), resid = residuals(fit_3_laplace))
+s <- sd(res$resid)
+
+p_resid <- ggplot(res, aes(fitted, resid)) +
+  geom_point() +
+  geom_hline(yintercept = 0) +
+  geom_hline(yintercept = c(-s, s), linetype = 2) +
+  labs(x = "Fitted values", y = "Residuals") + theme_classic()
+p_qq <- ggplot(res, aes(sample = resid)) +
+  stat_qq() + stat_qq_line() +
+  labs(x = "Theoretical quantiles", y = "Sample quantiles") + theme_classic()
+grid.arrange(p_resid, p_qq, ncol = 2)
+ggsave(file.path(fig_dir, "residual_diagnostics.png"),
+       arrangeGrob(p_resid, p_qq, ncol = 2), width = 10, height = 4, dpi = 150)
+```
+
+## Out-of-time check: 2023 season
+
+As an extra test, the models predicted per-round winnings for five players from the
+2023 LPGA season, using their public season statistics. The new data is standardized with the
+**2008** means and SDs so it is on the same scale as the training data. The predictions are
+inflation-adjusted by the ratio of total season purses ($100.1M in 2023 vs $60.3M in 2008).
+`avesand` is no longer published, so the "all predictors" model is refit without it.
+
+```{r predict-2023, fig.width=7, fig.height=5}
+fit_all_no_sand <- update(fit_all, . ~ . - avesand_std)
+
+std_with_2008 <- function(x, col) (x - mean(lpga[[col]])) / sd(lpga[[col]])
+
+players_2023 <- tibble(
+  name     = c("Wichanee Meechai", "Yu Liu", "Lauren Hartlage", "Hye-Jin Choi", "Paula Reto"),
+  rounds   = c(69, 88, 65, 87, 78),
+  pctgrn   = c(68.03, 71.88, 65.71, 72.29, 60.17),
+  aveputt  = c(29.71, 30.41, 30.03, 29.82, 29.31),
+  avedist  = c(256.97, 263.46, 263.43, 258.72, 254.78),
+  pctfrwy  = c(69.49, 66.48, 67.99, 77.51, 63.69),
+  pctsndsv = c(37.65, 43.75, 41.11, 45.19, 47.75),
+  prztot   = c(243154, 610993, 139919, 747355, 179827)
+) %>%
+  mutate(przrnd = prztot / rounds,
+         across(c(rounds, pctgrn, aveputt, avedist, pctfrwy, pctsndsv),
+                ~ std_with_2008(.x, cur_column()), .names = "{.col}_std"))
+
+purse_inflation <- 100.1 / 60.3
+
+preds_2023 <- players_2023 %>%
+  mutate(`3 predictors`                 = predict(fit_3, newdata = players_2023),
+         `3 predictors + Laplace prior` = predict(fit_3_laplace, newdata = players_2023),
+         `All predictors (no avesand)`  = predict(fit_all_no_sand, newdata = players_2023)) %>%
+  pivot_longer(c(`3 predictors`, `3 predictors + Laplace prior`, `All predictors (no avesand)`),
+               names_to = "model", values_to = "pred_log") %>%
+  mutate(predicted = exp(pred_log) * purse_inflation)
+
+lims <- range(c(preds_2023$przrnd, preds_2023$predicted)) / 1000
+p_2023 <- ggplot(preds_2023, aes(przrnd / 1000, predicted / 1000, colour = model)) +
+  geom_abline(intercept = 0, slope = 1) +
+  geom_point(size = 2.5) +
+  coord_fixed(xlim = lims, ylim = lims) +
+  scale_x_continuous(labels = ~ paste0("$", .x, "k")) +
+  scale_y_continuous(labels = ~ paste0("$", .x, "k")) +
+  labs(x = "Actual prize money per round (2023)",
+       y = "Predicted prize money per round (inflation-adjusted)",
+       colour = "Model") +
+  theme_classic() +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+p_2023
+save_fig(p_2023, "predictions_2023.png", width = 6, height = 6.5)
+```
+
+The models systematically **over-predict** 2023 earnings, although they keep the players in the
+right order. Likely reasons: purse sizes are not spread across players the same way as in 2008,
+field strength has risen, and only five players were checked.
+
+## Conclusions
+
+- A three-predictor Bayesian model (rounds played, greens in regulation %, average putts)
+  explains about **77%** of the variation in log prize money per round. That is as much as a model
+  with all seven statistics, and it does better on cross-validation.
+- Holding the other predictors fixed, a one-SD increase in **rounds played** is associated with about
+  **67% higher** per-round winnings, and a one-SD increase in **greens in regulation** with about
+  **38% higher** winnings. A one-SD increase in **putts per round** is associated with about **22% lower** winnings.
+- Driving distance, fairway accuracy and sand play add little once those three are known.
+- The model is a 2008 snapshot. Applying it to later seasons needs retraining on recent data.

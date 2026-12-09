@@ -1,0 +1,8 @@
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.html
+analysis/*_files/
+analysis/*_cache/
+.DS_Store
