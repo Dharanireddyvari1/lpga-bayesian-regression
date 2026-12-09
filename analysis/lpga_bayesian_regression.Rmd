@@ -251,8 +251,8 @@ p_2023
 save_fig(p_2023, "predictions_2023.png", width = 6, height = 6.5)
 ```
 
-The models systematically **over-predict** 2023 earnings, although they keep the players in the
-right order. Likely reasons: purse sizes are not spread across players the same way as in 2008,
+The models systematically **over-predict** 2023 earnings. They do separate the high earners from
+the low earners, but the two lowest earners are predicted in the wrong order. Likely reasons: purse sizes are not spread across players the same way as in 2008,
 field strength has risen, and only five players were checked.
 
 ## Conclusions
